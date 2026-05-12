@@ -98,6 +98,7 @@ class BacktestOrder:
     cancelled_at: Optional[datetime] = None
     reject_reason: Optional[str] = None
     fills: list["Fill"] = field(default_factory=list)
+    queue_ahead_shares: Optional[float] = None
 
     @property
     def remaining_size(self) -> float:
@@ -493,8 +494,13 @@ class MatchingEngine:
                 self._apply_cancel(order_id, effective_at)
                 self._pending_cancels.pop(order_id, None)
 
-        # 2. Reset residual book for this token to the new snapshot
+        # 2. Reset residual book for this token to the new snapshot. Before
+        # dropping the old view, advance maker FIFO queues by same-side depth
+        # that disappeared externally between snapshots.
+        old_book = self._books.get(snapshot.token_id)
         self._books[snapshot.token_id] = _ResidualBook(snapshot=snapshot)
+        if old_book is not None:
+            self._advance_resting_queues(snapshot.token_id, old_book, self._books[snapshot.token_id])
 
         # 3. Process orders newly admitted to the venue
         for order in list(self._orders.values()):
@@ -615,6 +621,7 @@ class MatchingEngine:
                     order.cancelled_at = order.venue_received_at
                 else:
                     order.state = OrderState.PARTIAL
+                    self._snapshot_queue_position(order, book)
                     self._add_to_working(order)
             else:
                 order.state = OrderState.FILLED
@@ -626,7 +633,94 @@ class MatchingEngine:
             order.cancelled_at = order.venue_received_at
         else:
             order.state = OrderState.WORKING
+            self._snapshot_queue_position(order, book)
             self._add_to_working(order)
+
+    def _snapshot_queue_position(self, order: BacktestOrder, book: _ResidualBook) -> None:
+        try:
+            from services.optimization.queue_ahead import compute_queue_ahead_shares
+
+            order.queue_ahead_shares = compute_queue_ahead_shares(
+                bids=book.snapshot.bids,
+                asks=book.snapshot.asks,
+                side=order.side,
+                limit_price=order.price,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("failed to snapshot maker queue position", extra={"order_id": order.order_id})
+            order.queue_ahead_shares = None
+
+    @staticmethod
+    def _eligible_same_side_depth(levels: Any, *, is_buy: bool, limit_price: float) -> float:
+        total = 0.0
+        for level in levels:
+            price = float(level.price)
+            if is_buy:
+                if price + 1e-12 < limit_price:
+                    continue
+            elif price - 1e-12 > limit_price:
+                continue
+            total += max(0.0, float(level.size or 0.0))
+        return total
+
+    @staticmethod
+    def _eligible_own_consumed(consumed_by_price: dict[float, float], *, is_buy: bool, limit_price: float) -> float:
+        total = 0.0
+        for price, size in consumed_by_price.items():
+            price = float(price)
+            if is_buy:
+                if price + 1e-12 < limit_price:
+                    continue
+            elif price - 1e-12 > limit_price:
+                continue
+            total += max(0.0, float(size or 0.0))
+        return total
+
+    def _advance_resting_queues(
+        self,
+        token_id: str,
+        old_book: _ResidualBook,
+        new_book: _ResidualBook,
+    ) -> None:
+        for order_id in list(self._working_by_token.get(token_id, [])):
+            order = self._orders.get(order_id)
+            if (
+                order is None
+                or order.is_terminal
+                or order.queue_ahead_shares is None
+                or order.queue_ahead_shares <= 0.0
+            ):
+                continue
+            side_norm = (order.side or "").upper()
+            is_buy = side_norm == "BUY"
+            limit_price = float(order.price)
+            old_levels = old_book.snapshot.bids if is_buy else old_book.snapshot.asks
+            new_levels = new_book.snapshot.bids if is_buy else new_book.snapshot.asks
+            own_consumed_by_price = old_book.consumed_bids if is_buy else old_book.consumed_asks
+            old_eligible_depth = self._eligible_same_side_depth(
+                old_levels,
+                is_buy=is_buy,
+                limit_price=limit_price,
+            )
+            new_eligible_depth = self._eligible_same_side_depth(
+                new_levels,
+                is_buy=is_buy,
+                limit_price=limit_price,
+            )
+            own_consumed = self._eligible_own_consumed(
+                own_consumed_by_price,
+                is_buy=is_buy,
+                limit_price=limit_price,
+            )
+            # Advance only on net disappearance of same-side depth at prices
+            # at-or-better than our resting limit.  Per-price decreases can be
+            # ordinary cancel/repost or repricing inside the eligible queue;
+            # treating those as fills would make maker orders fill too early.
+            external_consumed = max(0.0, old_eligible_depth - new_eligible_depth - own_consumed)
+            order.queue_ahead_shares = max(
+                0.0,
+                float(order.queue_ahead_shares) - external_consumed,
+            )
 
     def _add_to_working(self, order: BacktestOrder) -> None:
         ids = self._working_by_token.setdefault(order.token_id, [])
@@ -741,6 +835,8 @@ class MatchingEngine:
         """
         book = self._books.get(order.token_id)
         if book is None:
+            return
+        if order.queue_ahead_shares is not None and order.queue_ahead_shares > 1e-9:
             return
         snap = book.snapshot
         side_norm = (order.side or "").upper()

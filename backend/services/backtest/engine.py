@@ -589,6 +589,19 @@ class BacktestEngine:
             self.portfolio.closed_positions.append(pos)
             del self.portfolio.positions[key]
 
+        anchor_at: datetime | None = None
+        if self.portfolio.equity_history:
+            anchor_at = self.portfolio.equity_history[-1][0]
+        for pos in reversed(self.portfolio.closed_positions):
+            if pos.closed_at is not None:
+                if anchor_at is None or pos.closed_at >= anchor_at:
+                    anchor_at = pos.closed_at
+                break
+        if anchor_at is None:
+            anchor_at = datetime.now(timezone.utc)
+        self.portfolio.equity_history.append((anchor_at, self.portfolio.equity_usd()))
+        self.portfolio.cash_history.append((anchor_at, self.portfolio.cash_usd))
+
     def _build_result(self) -> BacktestResult:
         all_fills = self.matching.all_fills()
         rejected = sum(

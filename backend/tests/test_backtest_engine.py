@@ -189,6 +189,161 @@ class TestMatchingEngine:
         assert order.state == OrderState.FILLED
         assert order.filled_size == pytest.approx(10.0)
 
+    def test_resting_queue_clears_from_same_level_depth_removed(self):
+        me = self._engine()
+        me.advance_to(
+            BookSnapshot(
+                token_id="tok",
+                observed_at=T0,
+                bids=(PriceLevel(0.50, 20.0),),
+                asks=(PriceLevel(0.51, 20.0), PriceLevel(0.52, 100.0)),
+            )
+        )
+        order = BacktestOrder(
+            order_id=make_order_id(), token_id="tok", side="SELL",
+            price=0.52, size=10, tif=TIF_GTC, post_only=False,
+            submitted_at=T0,
+        )
+        me.submit(order)
+        me.advance_to(
+            BookSnapshot(
+                token_id="tok",
+                observed_at=T0 + timedelta(milliseconds=200),
+                bids=(PriceLevel(0.50, 20.0),),
+                asks=(PriceLevel(0.51, 20.0), PriceLevel(0.52, 100.0)),
+            )
+        )
+        assert order.state == OrderState.WORKING
+        assert order.queue_ahead_shares == pytest.approx(85.0)
+
+        me.advance_to(
+            BookSnapshot(
+                token_id="tok",
+                observed_at=T0 + timedelta(seconds=1),
+                bids=(PriceLevel(0.52, 20.0),),
+                asks=(PriceLevel(0.52, 35.0),),
+            )
+        )
+        assert order.state == OrderState.FILLED
+        assert order.filled_size == pytest.approx(10.0)
+
+    def test_resting_buy_queue_clears_from_same_level_depth_removed(self):
+        me = self._engine()
+        me.advance_to(
+            BookSnapshot(
+                token_id="tok",
+                observed_at=T0,
+                bids=(PriceLevel(0.48, 100.0), PriceLevel(0.47, 20.0)),
+                asks=(PriceLevel(0.50, 20.0),),
+            )
+        )
+        order = BacktestOrder(
+            order_id=make_order_id(), token_id="tok", side="BUY",
+            price=0.48, size=10, tif=TIF_GTC, post_only=False,
+            submitted_at=T0,
+        )
+        me.submit(order)
+        me.advance_to(
+            BookSnapshot(
+                token_id="tok",
+                observed_at=T0 + timedelta(milliseconds=200),
+                bids=(PriceLevel(0.48, 100.0), PriceLevel(0.47, 20.0)),
+                asks=(PriceLevel(0.50, 20.0),),
+            )
+        )
+        assert order.state == OrderState.WORKING
+        assert order.queue_ahead_shares == pytest.approx(65.0)
+
+        me.advance_to(
+            BookSnapshot(
+                token_id="tok",
+                observed_at=T0 + timedelta(seconds=1),
+                bids=(PriceLevel(0.48, 35.0),),
+                asks=(PriceLevel(0.48, 20.0),),
+            )
+        )
+        assert order.state == OrderState.FILLED
+        assert order.filled_size == pytest.approx(10.0)
+
+    def test_resting_sell_queue_does_not_advance_on_better_level_reprice(self):
+        me = self._engine()
+        me.advance_to(
+            BookSnapshot(
+                token_id="tok",
+                observed_at=T0,
+                bids=(PriceLevel(0.50, 20.0),),
+                asks=(PriceLevel(0.51, 20.0), PriceLevel(0.52, 100.0)),
+            )
+        )
+        order = BacktestOrder(
+            order_id=make_order_id(), token_id="tok", side="SELL",
+            price=0.52, size=10, tif=TIF_GTC, post_only=False,
+            submitted_at=T0,
+        )
+        me.submit(order)
+        me.advance_to(
+            BookSnapshot(
+                token_id="tok",
+                observed_at=T0 + timedelta(milliseconds=200),
+                bids=(PriceLevel(0.50, 20.0),),
+                asks=(PriceLevel(0.51, 20.0), PriceLevel(0.52, 100.0)),
+            )
+        )
+        assert order.queue_ahead_shares == pytest.approx(85.0)
+
+        # The better-priced 0.51 ask reprices to 0.50 without net eligible
+        # depth disappearing.  Queue should not advance merely because the
+        # specific price level disappeared.
+        me.advance_to(
+            BookSnapshot(
+                token_id="tok",
+                observed_at=T0 + timedelta(seconds=1),
+                bids=(PriceLevel(0.52, 20.0),),
+                asks=(PriceLevel(0.50, 20.0), PriceLevel(0.52, 100.0)),
+            )
+        )
+        assert order.state == OrderState.WORKING
+        assert order.queue_ahead_shares == pytest.approx(85.0)
+
+    def test_resting_buy_queue_does_not_advance_on_better_level_reprice(self):
+        me = self._engine()
+        me.advance_to(
+            BookSnapshot(
+                token_id="tok",
+                observed_at=T0,
+                bids=(PriceLevel(0.48, 100.0), PriceLevel(0.47, 20.0)),
+                asks=(PriceLevel(0.50, 20.0),),
+            )
+        )
+        order = BacktestOrder(
+            order_id=make_order_id(), token_id="tok", side="BUY",
+            price=0.48, size=10, tif=TIF_GTC, post_only=False,
+            submitted_at=T0,
+        )
+        me.submit(order)
+        me.advance_to(
+            BookSnapshot(
+                token_id="tok",
+                observed_at=T0 + timedelta(milliseconds=200),
+                bids=(PriceLevel(0.48, 100.0), PriceLevel(0.47, 20.0)),
+                asks=(PriceLevel(0.50, 20.0),),
+            )
+        )
+        assert order.queue_ahead_shares == pytest.approx(65.0)
+
+        # Depth moves from the same-price level to a better bid.  Net eligible
+        # same-side depth is unchanged, so this is not queue consumption.
+        me.advance_to(
+            BookSnapshot(
+                token_id="tok",
+                observed_at=T0 + timedelta(seconds=1),
+                bids=(PriceLevel(0.49, 65.0), PriceLevel(0.48, 35.0)),
+                asks=(PriceLevel(0.48, 20.0),),
+            )
+        )
+        assert order.state == OrderState.WORKING
+        assert order.queue_ahead_shares == pytest.approx(65.0)
+
     def test_cancel_with_latency_fills_in_window(self):
         me = self._engine()
         me.advance_to(_snap(T0, bid=0.50, ask=0.51, depth=1, qty=20))
@@ -231,6 +386,34 @@ class TestPortfolio:
         assert ok is False
         assert "per_market_cap" in (reason or "")
 
+    def test_equity_usd_marks_open_buy_at_market_value(self):
+        from services.backtest.matching_engine import Fill
+
+        p = Portfolio(PortfolioConfig(initial_capital_usd=1000.0))
+        p.apply_fill(
+            Fill(order_id="o1", token_id="t", side="BUY", price=0.50, size=100,
+                 fee_usd=0.0, occurred_at=T0, fill_index=0),
+            strategy_slug="x",
+        )
+        assert p.cash_usd == pytest.approx(950.0)
+        assert p.equity_usd() == pytest.approx(1000.0)
+        p.mark(token_id="t", price=0.60, at=T0 + timedelta(seconds=1))
+        assert p.equity_usd() == pytest.approx(1010.0)
+
+    def test_equity_usd_marks_open_short_at_buy_back_cost(self):
+        from services.backtest.matching_engine import Fill
+
+        p = Portfolio(PortfolioConfig(initial_capital_usd=1000.0))
+        p.apply_fill(
+            Fill(order_id="o1", token_id="t", side="SELL", price=0.50, size=100,
+                 fee_usd=0.0, occurred_at=T0, fill_index=0),
+            strategy_slug="x",
+        )
+        assert p.cash_usd == pytest.approx(1050.0)
+        assert p.equity_usd() == pytest.approx(1000.0)
+        p.mark(token_id="t", price=0.40, at=T0 + timedelta(seconds=1))
+        assert p.equity_usd() == pytest.approx(1010.0)
+
 
 # ── Walk-forward ─────────────────────────────────────────────────────────
 
@@ -272,6 +455,19 @@ class TestMetrics:
         lo, hi = bootstrap_ci(xs, statistic=lambda xs_: sum(xs_) / len(xs_), seed=42)
         assert lo is not None and hi is not None
         assert lo <= point <= hi
+
+    def test_bootstrap_ci_caps_large_sample_work(self):
+        xs = [float(i % 17) for i in range(50_000)]
+        calls = 0
+
+        def statistic(xs_):
+            nonlocal calls
+            calls += 1
+            return sum(xs_) / len(xs_)
+
+        lo, hi = bootstrap_ci(xs, statistic=statistic, seed=42)
+        assert lo is not None and hi is not None
+        assert calls <= 125
 
     def test_max_drawdown_basic(self):
         eq = [
@@ -509,3 +705,37 @@ class TestEndToEnd:
         # 1-trade backtest. Verify the structure.
         assert hasattr(result.metrics.sharpe, "value")
         assert hasattr(result.metrics.hit_rate, "ci_low")
+
+    @pytest.mark.asyncio
+    async def test_equity_history_anchors_to_final_equity(self):
+        br = _build_drifting_book(60)
+        intent = TradeIntent(
+            intent_id="i1", emitted_at=T0, token_id="tok", side="BUY",
+            size=20, limit_price=0.52, tif=TIF_IOC, post_only=False,
+            strategy_slug="never_exit",
+        )
+
+        class _NeverExit(BaseStrategy):
+            strategy_type = "never_exit"
+            name = "never"
+            description = "hold"
+
+            def should_exit(self, position, market_state):
+                return ExitDecision("hold", "always")
+
+        engine = BacktestEngine(
+            config=BacktestConfig(
+                portfolio=PortfolioConfig(initial_capital_usd=1000.0),
+                latency=LatencyModel.deterministic(submit_ms=100, cancel_ms=50),
+                final_close_at_last_mid=True,
+                seed=42,
+            ),
+            strategy=_NeverExit(),
+        )
+        result = await engine.run(book_source=br, trade_intents=[intent])
+        assert result.metrics.trade_count >= 1
+        assert result.equity_history
+        assert result.equity_history[-1][1] == pytest.approx(
+            result.final_equity_usd,
+            abs=1e-6,
+        )

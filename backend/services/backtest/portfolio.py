@@ -323,7 +323,17 @@ class Portfolio:
     # ── Reporting ─────────────────────────────────────────────────────
 
     def equity_usd(self) -> float:
-        return self.cash_usd + sum(p.unrealized_pnl_usd() for p in self.positions.values())
+        total = self.cash_usd
+        for pos in self.positions.values():
+            if pos.size <= 0:
+                continue
+            mark = pos.last_mark_price if pos.last_mark_price is not None else pos.entry_price
+            position_value = pos.size * mark
+            if pos.side == "BUY":
+                total += position_value
+            else:
+                total -= position_value
+        return total
 
     def gross_exposure_usd(self) -> float:
         return sum(
