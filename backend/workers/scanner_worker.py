@@ -73,11 +73,86 @@ def _clear_inflight_timed_task(label: str, task: asyncio.Task) -> None:
         _inflight_timed_tasks.pop(label, None)
 
 
-def _runtime_queue_pending() -> int:
+def _runtime_queue_depth() -> dict[str, int]:
     depth = get_queue_depth()
     if isinstance(depth, dict):
-        return sum(int(value) for value in depth.values())
-    return int(depth or 0)
+        normalized: dict[str, int] = {}
+        for raw_lane, raw_value in depth.items():
+            lane = str(raw_lane or "unknown").strip().lower() or "unknown"
+            count = max(0, int(raw_value or 0))
+            normalized[lane] = normalized.get(lane, 0) + count
+        return dict(sorted(normalized.items()))
+    return {"total": max(0, int(depth or 0))}
+
+
+def _runtime_queue_pending(depth: dict[str, int] | None = None) -> int:
+    queue_depth = depth if isinstance(depth, dict) else _runtime_queue_depth()
+    return sum(max(0, int(value or 0)) for value in queue_depth.values())
+
+
+def _safe_lane_metric_key(lane: str) -> str:
+    normalized = "".join(ch if ch.isalnum() else "_" for ch in str(lane or "").strip().lower())
+    return normalized[:40] or "unknown"
+
+
+def _format_queue_depth_for_activity(queue_depth: dict[str, int]) -> str:
+    if not queue_depth:
+        return "no lane depth available"
+    return ", ".join(f"{lane}={count}" for lane, count in sorted(queue_depth.items()))
+
+
+def _build_heavy_lane_backlog_diagnostics(
+    *,
+    queue_depth: dict[str, int],
+    threshold: int,
+    degrade_on_backlog_enabled: bool,
+    fast_inflight: bool,
+    heavy_inflight: bool,
+    full_snapshot_running: bool,
+    forced_degraded: bool,
+    forced_reason: object,
+    blocked_this_cycle: bool = False,
+) -> dict[str, object]:
+    normalized_depth = {
+        str(lane or "unknown").strip().lower() or "unknown": max(0, int(count or 0))
+        for lane, count in dict(queue_depth or {}).items()
+    }
+    total_pending = _runtime_queue_pending(normalized_depth)
+    threshold_value = max(1, int(threshold or 1))
+    over_threshold = total_pending >= threshold_value
+    dominant_lane = None
+    dominant_lane_pending = 0
+    if normalized_depth:
+        dominant_lane, dominant_lane_pending = max(
+            sorted(normalized_depth.items()),
+            key=lambda item: item[1],
+        )
+    items_to_drain = max(0, total_pending - threshold_value + 1) if over_threshold else 0
+
+    diagnostics: dict[str, object] = {
+        "total_pending": int(total_pending),
+        "threshold": int(threshold_value),
+        "over_threshold": bool(over_threshold),
+        "items_to_drain_below_threshold": int(items_to_drain),
+        "degrade_on_backlog_enabled": bool(degrade_on_backlog_enabled),
+        "backlog_gate_active": bool(degrade_on_backlog_enabled and over_threshold),
+        "heavy_scan_blocked_by_backlog": bool(blocked_this_cycle),
+        "dominant_lane": dominant_lane,
+        "dominant_lane_pending": int(dominant_lane_pending),
+        "fast_inflight": bool(fast_inflight),
+        "heavy_inflight": bool(heavy_inflight),
+        "full_snapshot_running": bool(full_snapshot_running),
+        "forced_degraded": bool(forced_degraded),
+        "forced_reason": str(forced_reason or "") or None,
+        "next_action": (
+            "drain_runtime_signal_queue"
+            if degrade_on_backlog_enabled and over_threshold
+            else "no_backlog_action"
+        ),
+    }
+    for lane, count in sorted(normalized_depth.items()):
+        diagnostics[f"depth_{_safe_lane_metric_key(lane)}"] = int(count)
+    return diagnostics
 
 
 def _is_upstream_resolution_error(exc: Exception) -> bool:
@@ -341,9 +416,26 @@ async def _run_scan_loop() -> None:
                 status = scanner.get_status()
                 tiered = status.get("tiered_scanning") or {}
                 lane_watchdogs = status.get("lane_watchdogs") or {}
+                heavy_backlog_threshold = max(
+                    1,
+                    int(getattr(settings, "SCANNER_DEGRADE_HEAVY_BACKLOG_THRESHOLD", 120) or 120),
+                )
+                degrade_on_backlog_enabled = bool(getattr(settings, "SCANNER_DEGRADE_HEAVY_ON_BACKLOG", True))
                 async with AsyncSessionLocal() as session:
-                    pending = _runtime_queue_pending()
+                    queue_depth = _runtime_queue_depth()
+                    pending = _runtime_queue_pending(queue_depth)
                     heartbeat_state["queue_pending"] = int(pending)
+                    heartbeat_state["heavy_lane_backlog_diagnostics"] = _build_heavy_lane_backlog_diagnostics(
+                        queue_depth=queue_depth,
+                        threshold=heavy_backlog_threshold,
+                        degrade_on_backlog_enabled=degrade_on_backlog_enabled,
+                        fast_inflight=bool(tiered.get("fast_inflight", False)),
+                        heavy_inflight=bool(tiered.get("heavy_inflight", False)),
+                        full_snapshot_running=bool(tiered.get("full_snapshot_strategy_running", False)),
+                        forced_degraded=bool(heartbeat_state.get("heavy_lane_forced_degraded", False)),
+                        forced_reason=heartbeat_state.get("heavy_lane_degraded_reason"),
+                        blocked_this_cycle=bool(degrade_on_backlog_enabled and pending >= heavy_backlog_threshold),
+                    )
                     await write_worker_snapshot(
                         session,
                         "scanner",
@@ -374,6 +466,10 @@ async def _run_scan_loop() -> None:
                                 heartbeat_state.get("heavy_lane_forced_degraded", False)
                             ),
                             "heavy_lane_degraded_reason": heartbeat_state.get("heavy_lane_degraded_reason"),
+                            "heavy_lane_backlog_diagnostics": heartbeat_state.get(
+                                "heavy_lane_backlog_diagnostics",
+                                {},
+                            ),
                         },
                         publish_event=False,
                     )
@@ -678,7 +774,19 @@ async def _run_scan_loop() -> None:
                         1,
                         int(getattr(settings, "SCANNER_DEGRADE_HEAVY_BACKLOG_THRESHOLD", 120) or 120),
                     )
-                    pending_for_heavy = _runtime_queue_pending()
+                    queue_depth_for_heavy = _runtime_queue_depth()
+                    pending_for_heavy = _runtime_queue_pending(queue_depth_for_heavy)
+                    heartbeat_state["heavy_lane_backlog_diagnostics"] = _build_heavy_lane_backlog_diagnostics(
+                        queue_depth=queue_depth_for_heavy,
+                        threshold=heavy_backlog_threshold,
+                        degrade_on_backlog_enabled=True,
+                        fast_inflight=False,
+                        heavy_inflight=False,
+                        full_snapshot_running=False,
+                        forced_degraded=bool(control.get("heavy_lane_forced_degraded", False)),
+                        forced_reason=control.get("heavy_lane_degraded_reason"),
+                        blocked_this_cycle=pending_for_heavy >= heavy_backlog_threshold,
+                    )
                     if pending_for_heavy >= heavy_backlog_threshold:
                         run_heavy_now = False
                         queue_backlogged = True
@@ -691,8 +799,10 @@ async def _run_scan_loop() -> None:
                                 heavy_backlog_threshold,
                             )
                             last_backlog_pending = pending_for_heavy
+                        lane_summary = _format_queue_depth_for_activity(queue_depth_for_heavy)
                         scanner._current_activity = (
-                            f"Heavy lane degraded: queue backlog {pending_for_heavy} >= {heavy_backlog_threshold}."
+                            f"Heavy lane degraded: queue backlog {pending_for_heavy} >= "
+                            f"{heavy_backlog_threshold} ({lane_summary})."
                         )
                     else:
                         queue_backlogged = False

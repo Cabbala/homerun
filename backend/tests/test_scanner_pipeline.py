@@ -301,6 +301,41 @@ class TestScanPipeline:
         assert scanner._cached_markets[0].id == "market-timeout-fallback"
 
 
+def test_heavy_lane_backlog_diagnostics_explain_queue_gate() -> None:
+    from services.worker_state import summarize_worker_stats
+    from workers import scanner_worker
+
+    diagnostics = scanner_worker._build_heavy_lane_backlog_diagnostics(
+        queue_depth={"general": 127, "crypto": 0},
+        threshold=120,
+        degrade_on_backlog_enabled=True,
+        fast_inflight=False,
+        heavy_inflight=False,
+        full_snapshot_running=False,
+        forced_degraded=False,
+        forced_reason=None,
+        blocked_this_cycle=True,
+    )
+
+    assert diagnostics["total_pending"] == 127
+    assert diagnostics["threshold"] == 120
+    assert diagnostics["over_threshold"] is True
+    assert diagnostics["items_to_drain_below_threshold"] == 8
+    assert diagnostics["backlog_gate_active"] is True
+    assert diagnostics["heavy_scan_blocked_by_backlog"] is True
+    assert diagnostics["dominant_lane"] == "general"
+    assert diagnostics["dominant_lane_pending"] == 127
+    assert diagnostics["depth_general"] == 127
+    assert diagnostics["depth_crypto"] == 0
+    assert diagnostics["next_action"] == "drain_runtime_signal_queue"
+
+    summarized = summarize_worker_stats({"heavy_lane_backlog_diagnostics": diagnostics})
+    summarized_diagnostics = summarized["heavy_lane_backlog_diagnostics"]
+    assert summarized_diagnostics["total_pending"] == 127
+    assert summarized_diagnostics["depth_general"] == 127
+    assert summarized_diagnostics["items_to_drain_below_threshold"] == 8
+
+
 @pytest.mark.asyncio
 async def test_enqueue_detection_batch_publishes_runtime_signals_when_snapshot_persist_fails(monkeypatch):
     from workers import scanner_worker
